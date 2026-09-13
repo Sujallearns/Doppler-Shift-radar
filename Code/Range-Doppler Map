@@ -1,0 +1,87 @@
+
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.signal import chirp, hilbert, correlate
+
+# Reuse the same setup/simulation functions from the consolidated pipeline
+from radar_pipeline import (
+    generate_tx_pulse, simulate_pulse_train,
+    fs, c, fc, PRI, N_pulses, T_window, R_true, v_true
+)
+
+
+def build_range_doppler_map(rx_pulses, tx_analytic):
+    """
+    For EVERY pulse, matched-filter across the ENTIRE receive window
+    (all possible range bins) - not just one known peak. Stack these
+    into a 2D matrix: rows = pulses (slow time), columns = range bins
+    (fast time delay). Then FFT down each column (across pulses) to
+    turn slow-time variation into a Doppler/velocity spectrum, one
+    range bin at a time.
+    """
+    lag_zero_index = len(tx_analytic) - 1
+
+    # First pass: matched filter every pulse, collect into a 2D matrix
+    mf_results = []
+    for rx in rx_pulses:
+        mf_output = correlate(rx, tx_analytic, mode='full')
+        mf_results.append(mf_output)
+    mf_matrix = np.array(mf_results)   # shape: (N_pulses, num_range_bins)
+
+    # Only keep bins from "zero delay" onward - negative delay bins
+    # aren't physically meaningful (echo can't arrive before it's sent)
+    mf_matrix = mf_matrix[:, lag_zero_index:]
+    num_range_bins = mf_matrix.shape[1]
+
+    # Convert each column index into a physical RANGE value
+    range_axis = (np.arange(num_range_bins) / fs) * c / 2
+
+    # FFT DOWN EACH COLUMN (across pulses = slow time) to get Doppler
+    # axis=0 means: do the FFT along the "pulse number" dimension,
+    # independently for every single range bin (column).
+    doppler_map = np.fft.fftshift(np.fft.fft(mf_matrix, axis=0), axes=0)
+    velocity_axis = np.fft.fftshift(np.fft.fftfreq(N_pulses, d=PRI)) * (c / fc) / 2
+
+    return np.abs(doppler_map), range_axis, velocity_axis
+
+
+if __name__ == "__main__":
+    # Re-run the same simulation as before (same target, same noise model)
+    t_pulse, tx_analytic = generate_tx_pulse()
+    rx_pulses, delay_samples, f_doppler_true, t_rx = simulate_pulse_train(
+        t_pulse, tx_analytic, R_true, v_true
+    )
+
+    rd_map, range_axis, velocity_axis = build_range_doppler_map(rx_pulses, tx_analytic)
+
+    # Only plot the physically meaningful range window (0 to T_window
+    # worth of range) - beyond that is just correlation sidelobes/padding
+    max_range_of_interest = (T_window * c) / 2
+    range_mask = range_axis <= max_range_of_interest
+
+    # ---- Plot the range-Doppler map ----
+    plt.figure(figsize=(9, 6))
+    # Use dB scale (20*log10) so weak sidelobes and the strong peak are
+    # both visible in the same image - a huge dynamic range otherwise.
+    rd_map_db = 20 * np.log10(rd_map / np.max(rd_map) + 1e-12)
+
+    plt.pcolormesh(
+        range_axis[range_mask], velocity_axis, rd_map_db[:, range_mask],
+        shading='auto', cmap='viridis', vmin=-40, vmax=0
+    )
+    plt.colorbar(label="Magnitude (dB, normalized)")
+    plt.scatter([R_true], [v_true], marker='x', color='red', s=120,
+                label=f"True target (R={R_true} m, v={v_true} m/s)")
+    plt.xlabel("Range (m)")
+    plt.ylabel("Velocity (m/s)")
+    plt.title("Range-Doppler Map")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("range_doppler_map.png", dpi=120)
+    print("Saved plot to 05_range_doppler_map.png")
+
+    # Also report the detected peak location directly from the map
+    peak_flat_index = np.argmax(rd_map[:, range_mask])
+    peak_v_idx, peak_r_idx = np.unravel_index(peak_flat_index, rd_map[:, range_mask].shape)
+    print(f"Detected peak: range = {range_axis[range_mask][peak_r_idx]:.1f} m, "
+          f"velocity = {velocity_axis[peak_v_idx]:.2f} m/s")
